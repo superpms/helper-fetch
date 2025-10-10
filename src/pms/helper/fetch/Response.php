@@ -8,7 +8,6 @@ class Response{
     protected mixed $body = null;
     protected array|null $cookie = null;
 
-
     public function __construct(
         /**
          * @var mixed $raw 响应原始数据
@@ -82,6 +81,19 @@ class Response{
     public function getJsonBody(bool $toArray = false){
         if (!empty($this->body) && json_validate($this->body)) {
             return json_decode($this->body, $toArray);
+        }
+        return null;
+    }
+
+    public function getXmlBody(bool $toArray = false)
+    {
+        $xmlDoc = simplexml_load_string($this->body);
+        if($xmlDoc === false){
+            return null;
+        }
+        $jsonStr = json_encode($xmlDoc);
+        if(json_validate($jsonStr)){
+            return json_decode($jsonStr, $toArray);
         }
         return null;
     }
