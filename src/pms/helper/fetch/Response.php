@@ -7,6 +7,10 @@ class Response{
     protected array|null $headers = null;
     protected mixed $body = null;
     protected array|null $cookie = null;
+    /** curl 执行错误码，0 表示传输完成 */
+    protected int $errno = 0;
+    /** curl 执行错误信息 */
+    protected string $error = '';
 
     public function __construct(
         /**
@@ -23,9 +27,11 @@ class Response{
         protected array $options,
     ){
 
-        if (isset($this->options[CURLOPT_HEADER]) && $this->options[CURLOPT_HEADER]) {
+        $this->errno = curl_errno($this->handler);
+        $this->error = curl_error($this->handler);
+        if (isset($this->options[CURLOPT_HEADER]) && $this->options[CURLOPT_HEADER] && is_string($this->raw)) {
             list($header, $body, $cookie) = $this->formatRaw($this->raw);
-            $this->handler = $header;
+            $this->headers = $header;
             $this->cookie = $cookie;
             $this->body = $body;
         } else {
@@ -60,6 +66,24 @@ class Response{
      */
     public function getInfo(int $opt): mixed{
         return curl_getinfo($this->handler, $opt);
+    }
+
+    /**
+     * 获取 curl 执行错误码，0 表示传输完成（如 28 超时、56 接收失败、92 HTTP/2 流错误）
+     * @return int
+     */
+    public function getErrno(): int
+    {
+        return $this->errno;
+    }
+
+    /**
+     * 获取 curl 执行错误信息，传输完成时为空串
+     * @return string
+     */
+    public function getError(): string
+    {
+        return $this->error;
     }
 
     public function getRaw()

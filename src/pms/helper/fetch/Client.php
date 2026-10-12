@@ -33,6 +33,10 @@ class Client
         CURLOPT_MAXREDIRS => 10,
         CURLOPT_SSL_VERIFYPEER => 0,
         CURLOPT_SSL_VERIFYHOST => 0,
+        // TCP 保活：长时间无数据的等待（如上游生成耗时）期间保持连接并探测断链，与 curl 命令行默认行为一致
+        CURLOPT_TCP_KEEPALIVE => 1,
+        CURLOPT_TCP_KEEPIDLE => 30,
+        CURLOPT_TCP_KEEPINTVL => 15,
     );
 
 
