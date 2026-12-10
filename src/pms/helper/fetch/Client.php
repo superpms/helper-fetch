@@ -187,8 +187,213 @@ class Client
     }
 
 
+    /**
+     * 按请求信封生成客户端；stream 模式须再调用 onChunk、onSse，download 模式须再调用 saveTo。
+     * @param Envelope $envelope 请求信封
+     * @return static
+     */
+    public static function fromEnvelope(Envelope $envelope): static
+    {
+        $client = new static();
+        $client->envelopeMode = $envelope->response['mode'];
+        $client->options = array_replace($client->options, [
+            CURLOPT_URL => $envelope->fullUrl(),
+            CURLOPT_CUSTOMREQUEST => $envelope->method,
+            CURLOPT_TIMEOUT => $envelope->timeout,
+            CURLOPT_CONNECTTIMEOUT => $envelope->connectTimeout,
+            CURLOPT_FOLLOWLOCATION => $envelope->options['follow_redirects'] ? 1 : 0,
+            CURLOPT_MAXREDIRS => $envelope->options['max_redirects'],
+            CURLOPT_SSL_VERIFYPEER => $envelope->options['verify_tls'] ? 1 : 0,
+            CURLOPT_SSL_VERIFYHOST => $envelope->options['verify_tls'] ? 2 : 0,
+            CURLOPT_TCP_KEEPALIVE => $envelope->options['tcp_keepalive'] ? 1 : 0,
+        ]);
+        if ($envelope->method === 'HEAD') {
+            $client->options[CURLOPT_NOBODY] = 1;
+        }
+        if (!$envelope->options['compressed']) {
+            unset($client->options[CURLOPT_ENCODING]);
+        }
+        if ($envelope->options['http_version'] !== null) {
+            $client->options[CURLOPT_HTTP_VERSION] = match ($envelope->options['http_version']) {
+                '1.0' => CURL_HTTP_VERSION_1_0,
+                '1.1' => CURL_HTTP_VERSION_1_1,
+                '2' => CURL_HTTP_VERSION_2_0,
+            };
+        }
+        if ($envelope->options['proxy'] !== null) {
+            $client->options[CURLOPT_PROXY] = $envelope->options['proxy'];
+        }
+        if ($envelope->options['user_agent'] !== null) {
+            $client->options[CURLOPT_USERAGENT] = $envelope->options['user_agent'];
+        }
+        if ($envelope->options['referer'] !== null) {
+            $client->options[CURLOPT_REFERER] = $envelope->options['referer'];
+        }
+
+        $headers = $envelope->headers;
+        $declared = array_change_key_case($headers);
+        $body = $envelope->body;
+        if ($body !== null) {
+            [$payload, $contentType] = match ($body['type']) {
+                'json' => [json_encode($body['content'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'application/json'],
+                'form' => [self::formBody($body['content']), 'application/x-www-form-urlencoded'],
+                'text' => [$body['content'], 'text/plain; charset=utf-8'],
+                'base64' => [base64_decode($body['content'], true), 'application/octet-stream'],
+                'multipart' => [self::multipartBody($body), null],
+            };
+            if ($contentType !== null && !isset($declared['content-type'])) {
+                $headers['Content-Type'] = [$contentType];
+            }
+            $client->options[CURLOPT_POSTFIELDS] = $payload;
+        }
+        $lines = [];
+        foreach ($headers as $name => $values) {
+            foreach ($values as $value) {
+                $lines[] = $name . ': ' . $value;
+            }
+        }
+        $client->options[CURLOPT_HTTPHEADER] = $lines;
+        return $client;
+    }
+
+    /**
+     * stream 模式按收到的原始数据块回调。
+     * @param callable(string): void $onChunk
+     * @return static
+     */
+    public function onChunk(callable $onChunk): static
+    {
+        $this->assertEnvelopeMode('stream');
+        $this->options[CURLOPT_WRITEFUNCTION] = static function ($curl, string $chunk) use ($onChunk): int {
+            $onChunk($chunk);
+            return strlen($chunk);
+        };
+        return $this;
+    }
+
+    /**
+     * stream 模式按 SSE 事件回调：事件名与 data 原文，多行 data 以换行连接；响应体原文同时保留在 Response。
+     * @param callable(string, string): void $onEvent
+     * @return static
+     */
+    public function onSse(callable $onEvent): static
+    {
+        $this->assertEnvelopeMode('stream');
+        $buffer = '';
+        $event = '';
+        $data = [];
+        $this->streamBody = '';
+        $dispatch = static function (string $line) use (&$event, &$data, $onEvent): void {
+            if ($line === '') {
+                if ($data !== []) {
+                    $onEvent($event, implode("\n", $data));
+                }
+                $event = '';
+                $data = [];
+            } elseif (str_starts_with($line, 'event:')) {
+                $event = trim(substr($line, 6));
+            } elseif (str_starts_with($line, 'data:')) {
+                $data[] = ltrim(substr($line, 5));
+            }
+        };
+        $this->options[CURLOPT_WRITEFUNCTION] = function ($curl, string $chunk) use (&$buffer, $dispatch): int {
+            $this->streamBody .= $chunk;
+            $buffer .= $chunk;
+            while (($position = strpos($buffer, "\n")) !== false) {
+                $dispatch(rtrim(substr($buffer, 0, $position), "\r"));
+                $buffer = substr($buffer, $position + 1);
+            }
+            return strlen($chunk);
+        };
+        $this->streamFinish = static function () use (&$buffer, $dispatch): void {
+            if ($buffer !== '') {
+                $dispatch(rtrim($buffer, "\r"));
+            }
+            $dispatch('');
+        };
+        return $this;
+    }
+
+    /**
+     * download 模式把响应体边下边写入指定文件。
+     * @param string $path 本地文件路径
+     * @return static
+     */
+    public function saveTo(string $path): static
+    {
+        $this->assertEnvelopeMode('download');
+        $this->downloadPath = $path;
+        return $this;
+    }
+
+    /** 信封要求的响应接收方式，普通构造的客户端为 null。 */
+    protected ?string $envelopeMode = null;
+
+    /** SSE 模式保留的响应体原文。 */
+    protected ?string $streamBody = null;
+
+    /** SSE 模式在传输结束后补发末尾事件。 */
+    protected ?\Closure $streamFinish = null;
+
+    /** download 模式的落盘路径。 */
+    protected ?string $downloadPath = null;
+
+    protected function assertEnvelopeMode(string $mode): void
+    {
+        if ($this->envelopeMode !== $mode) {
+            throw new \LogicException('请求信封 response.mode 为 ' . ($this->envelopeMode ?? '空') . '，不能按 ' . $mode . ' 接收');
+        }
+    }
+
+    private static function formBody(array $content): string
+    {
+        $pairs = [];
+        foreach ($content as $name => $value) {
+            foreach ((array)$value as $item) {
+                $pairs[] = rawurlencode($name) . '=' . rawurlencode($item);
+            }
+        }
+        return implode('&', $pairs);
+    }
+
+    private static function multipartBody(array $body): array
+    {
+        $fields = $body['fields'];
+        foreach ($body['files'] as $file) {
+            $fields[$file['field']] = new \CURLStringFile(base64_decode($file['content'], true), $file['filename'], $file['mime']);
+        }
+        return $fields;
+    }
+
     public function execute(): Response
     {
+        if ($this->envelopeMode === 'stream' && !isset($this->options[CURLOPT_WRITEFUNCTION])) {
+            throw new \LogicException('请求信封为 stream 模式，须先调用 onChunk、onSse');
+        }
+        if ($this->envelopeMode === 'download') {
+            if ($this->downloadPath === null) {
+                throw new \LogicException('请求信封为 download 模式，须先调用 saveTo');
+            }
+            $file = fopen($this->downloadPath, 'wb');
+            if ($file === false) {
+                throw new \RuntimeException('下载文件无法写入：' . $this->downloadPath);
+            }
+            $this->options[CURLOPT_FILE] = $file;
+            unset($this->options[CURLOPT_RETURNTRANSFER]);
+            try {
+                curl_setopt_array($this->handler, $this->options);
+                return new Response(curl_exec($this->handler), $this->handler, $this->options);
+            } finally {
+                fclose($file);
+            }
+        }
+        if ($this->streamFinish !== null) {
+            curl_setopt_array($this->handler, $this->options);
+            $raw = curl_exec($this->handler);
+            ($this->streamFinish)();
+            return new Response($raw === false ? false : $this->streamBody, $this->handler, $this->options);
+        }
+
         curl_setopt_array($this->handler, $this->options);
         if (curl_errno($this->handler)) {
             throw new \Exception(curl_error($this->handler), curl_errno($this->handler));
