@@ -40,20 +40,9 @@ $client->addOptions([
 
 批量传数组时，当前实现并不会直接把数组平铺合并为多个 cURL 选项。需要扩展批量覆盖能力时，应先修正这个分支，并同步补文档和测试。
 
-## Header 解析触发条件与风险
+## Header 解析
 
-默认选项 `CURLOPT_HEADER` 是 `0`，所以大多数响应不会进入 Header/Cookie 拆解。只有当执行前选项中 `CURLOPT_HEADER` 为真时，`Response` 才会调用 `formatRaw()`。
-
-当前 Header 开启路径存在明确实现风险：
-
-- `formatRaw()` 返回的 `$header` 是 JSON 字符串。
-- 构造函数执行 `$this->handler = $header`，会把 typed `\CurlHandle` 属性覆盖成字符串。
-- `$this->headers` 没有被赋值。
-- `getHeaders(): array` 返回默认 `null` 时会和返回类型冲突。
-
-所以当前代码不能把 Header 拆解视为稳定可用能力。维护者若要支持 Header 读取，应保留原 cURL handler，把解析后的 Header 数组写入 `$this->headers`，并重新确认 `getInfo()`、`getHeaders()`、`getCookie()` 的行为。
-
-当前 `setData()` 的 `HEAD` 分支只设置 `CURLOPT_HEADER => 1`，没有设置 `CURLOPT_NOBODY`。如果维护真正的 HEAD 请求语义，需要同时核对 cURL 方法、是否读取 body、远端返回和 `Response::formatRaw()` 拆解。
+开启 `CURLOPT_HEADER` 时，`Response` 根据 cURL 返回的头部长度分离响应头与正文，并保留句柄供 `getInfo()` 使用。信封的[响应分支](../reference/api.md#响应分支)使用本次执行的 HTTP 状态和媒体类型快照。
 
 ## 异常触发点
 
@@ -77,8 +66,4 @@ if (curl_errno($this->handler)) {
 
 - `setData()` 依赖先设置 `CURLOPT_CUSTOMREQUEST`。
 - `addCookie()` 的 key/value 分支内部变量名不一致。
-- `formatRaw()` 对多段响应、重定向 Header、Header 数组返回结构的处理比较粗糙。
-- Header 开启路径会把 `$handler` 从 `\CurlHandle` 覆盖成 Header 字符串，且没有给 `$headers` 赋值。
-- `getHeaders()` 声明返回 `array`，但当前会返回默认 `null`，存在返回类型冲突风险。
-
-这些都是当前代码事实，不应在文档中包装成已完善能力。维护者需要改动时，应先补测试或最小复现实例。
+- `getHeaders()` 只保留最后一组响应头，同名键保留最后一个值。

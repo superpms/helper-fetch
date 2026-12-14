@@ -61,11 +61,11 @@ $client->setUrl('https://example.com/api')
 
 `POST` 分支会启用 `CURLOPT_POST` 并把原始 `$data` 写入 `CURLOPT_POSTFIELDS`。
 
-包不会替调用方决定 JSON、表单或 multipart 格式。调用方应自己编码数据并设置 Header。
+直接使用 `setData()` 时由调用方编码数据并设置请求头。使用[请求信封](../reference/api.md#请求信封)时按 `request.body.type` 编码。
 
 ### HEAD
 
-`HEAD` 分支当前只设置 `CURLOPT_HEADER => 1`。这会让响应原始数据包含 Header，并触发 `Response` 的 Header 拆解路径；但该路径当前存在 handler 类型覆盖和 headers 未赋值风险，不能视为稳定的 Header 读取能力。
+`HEAD` 分支当前只设置 `CURLOPT_HEADER => 1`。这会让响应原始数据包含 Header，并触发 `Response` 的 Header 拆解路径。
 
 ## Header
 
@@ -108,6 +108,6 @@ $response = $client->execute();
 1. `curl_setopt_array($this->handler, $this->options)`
 2. 检查 `curl_errno($this->handler)`
 3. 执行 `curl_exec($this->handler)`
-4. 返回 `new Response($raw, $this->handler, $this->options)`
+4. 返回 `new Response($raw, $this->handler, $this->options, $this->responseDeclaration)`
 
 当前源码在 `curl_exec()` 前检查 `curl_errno()`。这意味着运行时传输错误是否被抛出，取决于 cURL 句柄在执行前已经携带的错误状态；维护错误处理时要特别核对这一点。

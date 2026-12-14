@@ -9,6 +9,32 @@
 - 自动加载：`pms\\` -> `src/pms/`
 - 运行要求：`php >= 8.1`、`ext-curl`
 
+## 请求信封
+
+[`envelope.example.json`](envelope.example.json) 展示一次请求及其响应分支。`Envelope::fromArray()` 和 `Envelope::fromJson()` 解析声明。`request` 必填 `url`、`method`、`timeout`，可配置 `query`、`headers`、`body`、`connect_timeout`、`options`。`response` 默认缓冲原文。
+
+```php
+use pms\helper\fetch\Client;
+use pms\helper\fetch\Envelope;
+
+$envelope = Envelope::fromJson($json);
+$response = Client::fromEnvelope($envelope)->execute();
+$result = $response->getResult();
+$output = $response->getOutput();
+```
+
+- `$envelope->request` 与 `$envelope->response` 是规范化的声明。`toArray()` 和 `toJson()` 导出信封，`fullUrl()` 返回追加查询参数后的地址。`with(['request' => ['timeout' => 60]])` 返回新信封，按字段替换请求参数。传入 `response` 时整体替换响应声明。
+- `response.mode` 默认为 `buffer`。`format` 支持 json、xml、text、raw。提供 `cases` 时默认 json，其他情况默认 raw。可用 `content_type` 指定媒体类型，匹配时忽略大小写和分号后的参数。
+- `stream` 模式的 raw、sse 分别在执行前绑定 `onChunk()`、`onSse()`。`download` 模式绑定 `saveTo($localPath)`。这两种模式不匹配响应分支。
+
+### 响应分支
+
+首次调用 `getResult()` 或 `getOutput()` 时，按顺序选择第一个匹配的 `response.cases` 项并缓存结果。每项提供 HTTP 状态码列表 `http_status` 和调用方自定的非空字符串 `result`，可附加 `schema` 与 `output`。HTTP 200 相同时可用 `{"type":"object","required":["code"],"properties":{"code":{"const":0}}}` 区分响应。
+
+- `schema` 支持 JSON Schema 的单一 `type`、`required`、`properties`、布尔 `additionalProperties`、`items`、`const`、`enum`、`minLength`、`maxLength`、`minItems`、`maxItems`、`minimum`、`maximum`。未支持的关键字在构造时抛出 `InvalidArgumentException`。
+- `output` 从解析后的响应体根部取值。例如 `{"code":"error.error_code","first":"items.0.id"}`。路径缺失时该字段为 `null`，对象转成 PHP 关联数组。
+- 没有分支、未匹配、传输失败均返回 `null` 和 `[]`。HTTP 错误状态可以显式声明分支。需要解析的 JSON、XML 无效时分别抛出 `JsonException`、`UnexpectedValueException`，原文仍可通过 `getBody()` 读取。业务含义由调用方决定。
+
 ## Client
 
 类名：`pms\helper\fetch\Client`
@@ -105,6 +131,7 @@ public function __construct(
     mixed $raw,
     \CurlHandle $handler,
     array $options,
+    array $declaration = [],
 )
 ```
 
@@ -129,7 +156,7 @@ public function __construct(
 
 #### `getCookie(): mixed`
 
-返回拆解出的 Cookie。只有请求开启 Header 返回时才可能有值，但当前 Header 开启路径存在 handler 类型覆盖风险，调用方不应把它视为稳定能力。
+启用响应头拆解时返回 Set-Cookie 名值列表，默认返回 `null`。
 
 #### `getBody(): mixed`
 
@@ -145,6 +172,12 @@ body 是合法 JSON 时返回解码结果，否则返回 `null`。传 `true` 时
 
 #### `getHeaders(): array`
 
-源码声明返回 `array`，但当前实现没有给 `$this->headers` 赋值，默认值是 `null`。
+启用 `CURLOPT_HEADER` 后返回最终响应头的键值映射，默认返回空数组。
 
-同时，开启 `CURLOPT_HEADER` 后构造函数会把 `formatRaw()` 返回的 Header 字符串写入 `$this->handler`，覆盖 typed `\CurlHandle` 属性。该路径属于需要维护者修复的实现边界，不是稳定 Header 数组读取能力。
+#### `getResult(): ?string` 和 `getOutput(): array`
+
+返回命中分支的自定义标识和映射字段，详见[响应分支](#响应分支)。
+
+#### `getErrno(): int` 和 `getError(): string`
+
+读取本次执行的 cURL 错误码和错误信息。传输完成时错误码为 0。

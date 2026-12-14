@@ -195,44 +195,45 @@ class Client
     public static function fromEnvelope(Envelope $envelope): static
     {
         $client = new static();
-        $client->envelopeMode = $envelope->response['mode'];
+        $client->responseDeclaration = $envelope->response;
+        $request = $envelope->request;
         $client->options = array_replace($client->options, [
             CURLOPT_URL => $envelope->fullUrl(),
-            CURLOPT_CUSTOMREQUEST => $envelope->method,
-            CURLOPT_TIMEOUT => $envelope->timeout,
-            CURLOPT_CONNECTTIMEOUT => $envelope->connectTimeout,
-            CURLOPT_FOLLOWLOCATION => $envelope->options['follow_redirects'] ? 1 : 0,
-            CURLOPT_MAXREDIRS => $envelope->options['max_redirects'],
-            CURLOPT_SSL_VERIFYPEER => $envelope->options['verify_tls'] ? 1 : 0,
-            CURLOPT_SSL_VERIFYHOST => $envelope->options['verify_tls'] ? 2 : 0,
-            CURLOPT_TCP_KEEPALIVE => $envelope->options['tcp_keepalive'] ? 1 : 0,
+            CURLOPT_CUSTOMREQUEST => $request['method'],
+            CURLOPT_TIMEOUT => $request['timeout'],
+            CURLOPT_CONNECTTIMEOUT => $request['connect_timeout'],
+            CURLOPT_FOLLOWLOCATION => $request['options']['follow_redirects'] ? 1 : 0,
+            CURLOPT_MAXREDIRS => $request['options']['max_redirects'],
+            CURLOPT_SSL_VERIFYPEER => $request['options']['verify_tls'] ? 1 : 0,
+            CURLOPT_SSL_VERIFYHOST => $request['options']['verify_tls'] ? 2 : 0,
+            CURLOPT_TCP_KEEPALIVE => $request['options']['tcp_keepalive'] ? 1 : 0,
         ]);
-        if ($envelope->method === 'HEAD') {
+        if ($request['method'] === 'HEAD') {
             $client->options[CURLOPT_NOBODY] = 1;
         }
-        if (!$envelope->options['compressed']) {
+        if (!$request['options']['compressed']) {
             unset($client->options[CURLOPT_ENCODING]);
         }
-        if ($envelope->options['http_version'] !== null) {
-            $client->options[CURLOPT_HTTP_VERSION] = match ($envelope->options['http_version']) {
+        if ($request['options']['http_version'] !== null) {
+            $client->options[CURLOPT_HTTP_VERSION] = match ($request['options']['http_version']) {
                 '1.0' => CURL_HTTP_VERSION_1_0,
                 '1.1' => CURL_HTTP_VERSION_1_1,
                 '2' => CURL_HTTP_VERSION_2_0,
             };
         }
-        if ($envelope->options['proxy'] !== null) {
-            $client->options[CURLOPT_PROXY] = $envelope->options['proxy'];
+        if ($request['options']['proxy'] !== null) {
+            $client->options[CURLOPT_PROXY] = $request['options']['proxy'];
         }
-        if ($envelope->options['user_agent'] !== null) {
-            $client->options[CURLOPT_USERAGENT] = $envelope->options['user_agent'];
+        if ($request['options']['user_agent'] !== null) {
+            $client->options[CURLOPT_USERAGENT] = $request['options']['user_agent'];
         }
-        if ($envelope->options['referer'] !== null) {
-            $client->options[CURLOPT_REFERER] = $envelope->options['referer'];
+        if ($request['options']['referer'] !== null) {
+            $client->options[CURLOPT_REFERER] = $request['options']['referer'];
         }
 
-        $headers = $envelope->headers;
+        $headers = $request['headers'];
         $declared = array_change_key_case($headers);
-        $body = $envelope->body;
+        $body = $request['body'];
         if ($body !== null) {
             [$payload, $contentType] = match ($body['type']) {
                 'json' => [json_encode($body['content'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'application/json'],
@@ -263,7 +264,7 @@ class Client
      */
     public function onChunk(callable $onChunk): static
     {
-        $this->assertEnvelopeMode('stream');
+        $this->assertStreamFormat('raw');
         $this->options[CURLOPT_WRITEFUNCTION] = static function ($curl, string $chunk) use ($onChunk): int {
             $onChunk($chunk);
             return strlen($chunk);
@@ -278,7 +279,7 @@ class Client
      */
     public function onSse(callable $onEvent): static
     {
-        $this->assertEnvelopeMode('stream');
+        $this->assertStreamFormat('sse');
         $buffer = '';
         $event = '';
         $data = [];
@@ -326,8 +327,8 @@ class Client
         return $this;
     }
 
-    /** 信封要求的响应接收方式，普通构造的客户端为 null。 */
-    protected ?string $envelopeMode = null;
+    /** 本次请求的响应声明，交由 Response 解释。 */
+    private array $responseDeclaration = [];
 
     /** SSE 模式保留的响应体原文。 */
     protected ?string $streamBody = null;
@@ -340,8 +341,16 @@ class Client
 
     protected function assertEnvelopeMode(string $mode): void
     {
-        if ($this->envelopeMode !== $mode) {
-            throw new \LogicException('请求信封 response.mode 为 ' . ($this->envelopeMode ?? '空') . '，不能按 ' . $mode . ' 接收');
+        if (($this->responseDeclaration['mode'] ?? null) !== $mode) {
+            throw new \LogicException('请求信封 response.mode 为 ' . ($this->responseDeclaration['mode'] ?? '空') . '，不能按 ' . $mode . ' 接收');
+        }
+    }
+
+    private function assertStreamFormat(string $format): void
+    {
+        $this->assertEnvelopeMode('stream');
+        if ($this->responseDeclaration['format'] !== $format) {
+            throw new \LogicException("当前接收方式要求 response.format 为 {$format}");
         }
     }
 
@@ -367,10 +376,10 @@ class Client
 
     public function execute(): Response
     {
-        if ($this->envelopeMode === 'stream' && !isset($this->options[CURLOPT_WRITEFUNCTION])) {
+        if (($this->responseDeclaration['mode'] ?? null) === 'stream' && !isset($this->options[CURLOPT_WRITEFUNCTION])) {
             throw new \LogicException('请求信封为 stream 模式，须先调用 onChunk、onSse');
         }
-        if ($this->envelopeMode === 'download') {
+        if (($this->responseDeclaration['mode'] ?? null) === 'download') {
             if ($this->downloadPath === null) {
                 throw new \LogicException('请求信封为 download 模式，须先调用 saveTo');
             }
@@ -382,7 +391,7 @@ class Client
             unset($this->options[CURLOPT_RETURNTRANSFER]);
             try {
                 curl_setopt_array($this->handler, $this->options);
-                return new Response(curl_exec($this->handler), $this->handler, $this->options);
+                return new Response(curl_exec($this->handler), $this->handler, $this->options, $this->responseDeclaration);
             } finally {
                 fclose($file);
             }
@@ -391,14 +400,14 @@ class Client
             curl_setopt_array($this->handler, $this->options);
             $raw = curl_exec($this->handler);
             ($this->streamFinish)();
-            return new Response($raw === false ? false : $this->streamBody, $this->handler, $this->options);
+            return new Response($raw === false ? false : $this->streamBody, $this->handler, $this->options, $this->responseDeclaration);
         }
 
         curl_setopt_array($this->handler, $this->options);
         if (curl_errno($this->handler)) {
             throw new \Exception(curl_error($this->handler), curl_errno($this->handler));
         }
-        return new Response(curl_exec($this->handler),$this->handler,$this->options);
+        return new Response(curl_exec($this->handler),$this->handler,$this->options, $this->responseDeclaration);
     }
 
 

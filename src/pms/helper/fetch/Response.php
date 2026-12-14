@@ -4,7 +4,10 @@ namespace pms\helper\fetch;
 
 class Response{
 
-    protected array|null $headers = null;
+    protected array $headers = [];
+    private int $status;
+    private string $contentType;
+    private ?array $matched = null;
     protected mixed $body = null;
     protected array|null $cookie = null;
     /** curl 执行错误码，0 表示传输完成 */
@@ -25,8 +28,11 @@ class Response{
          * @var array 请求前置的选项
          */
         protected array $options,
+        private readonly array $declaration = [],
     ){
 
+        $this->status = (int)curl_getinfo($handler, CURLINFO_HTTP_CODE);
+        $this->contentType = strtolower(trim(explode(';', (string)curl_getinfo($handler, CURLINFO_CONTENT_TYPE), 2)[0]));
         $this->errno = curl_errno($this->handler);
         $this->error = curl_error($this->handler);
         if (isset($this->options[CURLOPT_HEADER]) && $this->options[CURLOPT_HEADER] && is_string($this->raw)) {
@@ -102,24 +108,18 @@ class Response{
         return $this->body;
     }
 
-    public function getJsonBody(bool $toArray = false){
-        if (!empty($this->body) && json_validate($this->body)) {
-            return json_decode($this->body, $toArray);
-        }
-        return null;
+    public function getJsonBody(bool $toArray = false): mixed
+    {
+        return is_string($this->body) ? json_decode($this->body, $toArray) : null;
     }
 
-    public function getXmlBody(bool $toArray = false)
+    public function getXmlBody(bool $toArray = false): mixed
     {
-        $xmlDoc = simplexml_load_string($this->body);
-        if($xmlDoc === false){
+        if (!is_string($this->body)) {
             return null;
         }
-        $jsonStr = json_encode($xmlDoc);
-        if(json_validate($jsonStr)){
-            return json_decode($jsonStr, $toArray);
-        }
-        return null;
+        $xml = simplexml_load_string($this->body, \SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING | LIBXML_NOCDATA);
+        return $xml === false ? null : json_decode(json_encode($xml, JSON_THROW_ON_ERROR), $toArray);
     }
 
     public function getHeaders(): array
@@ -127,28 +127,89 @@ class Response{
         return $this->headers;
     }
 
-
-    protected function formatRaw(string $message): array{
-        $result_arr = explode("\r\n\r\n", $message);
-        $header = $result_arr[count($result_arr) - 2];
-        $body = $result_arr[count($result_arr) - 1];
-        if (count($result_arr) > 2) {
-            $header = $message;
-        }
-        preg_match_all("/Set\-Cookie:([^;]*);/", $header, $matches);
-        $cookie = $matches[1];
-        $header_str = explode("\r\n", $header);
-        $header_array = [];
-        foreach ($header_str as $value) {
-            if (!str_contains($value, 'HTTP/')) {
-                $temp = explode(": ", $value);
-                if (count($temp) === 2) {
-                    $header_array[$temp[0]] = $temp[1];
-                }
-            }
-        }
-        $header = json_encode($header_array);
-        return [$header, $body, $cookie];
+    /** 首个匹配分支的调用方标识，未命中时返回 null。 */
+    public function getResult(): ?string
+    {
+        return $this->matchCase()['result'];
     }
 
+    /** 按同一分支的 output 映射提取字段，未命中时返回空数组。 */
+    public function getOutput(): array
+    {
+        return $this->matchCase()['output'];
+    }
+
+    /** 按 HTTP 状态、媒体类型及响应结构匹配，保留原始响应供调用方检查。 */
+    private function matchCase(): array
+    {
+        if ($this->matched !== null) {
+            return $this->matched;
+        }
+        $empty = ['result' => null, 'output' => []];
+        $cases = $this->declaration['cases'] ?? [];
+        if (!$cases || $this->errno !== 0 || !is_string($this->body)
+            || (isset($this->declaration['content_type']) && $this->declaration['content_type'] !== $this->contentType)) {
+            return $this->matched = $empty;
+        }
+
+        $parsed = false;
+        foreach ($cases as $case) {
+            if (!in_array($this->status, $case['http_status'], true)) {
+                continue;
+            }
+            if (!$parsed) {
+                $body = match ($this->declaration['format']) {
+                    'json' => json_decode($this->body, false, 512, JSON_THROW_ON_ERROR),
+                    'xml' => $this->getXmlBody() ?? throw new \UnexpectedValueException('响应体不是有效的 XML'),
+                    'raw', 'text' => $this->body,
+                };
+                $parsed = true;
+            }
+            if (!ResponseSchema::matches($case['schema'], $body)) {
+                continue;
+            }
+            $output = [];
+            foreach ($case['output'] as $name => $path) {
+                $value = $body;
+                foreach (explode('.', $path) as $segment) {
+                    if ($value instanceof \stdClass) {
+                        $value = $value->{$segment} ?? null;
+                    } elseif (is_array($value)) {
+                        $value = $value[$segment] ?? null;
+                    } else {
+                        $value = null;
+                        break;
+                    }
+                }
+                $output[$name] = self::fieldValue($value);
+            }
+            return $this->matched = ['result' => $case['result'], 'output' => $output];
+        }
+        return $this->matched = $empty;
+    }
+
+    /** JSON 对象在字段提取后转换为 PHP 关联数组。 */
+    private static function fieldValue(mixed $value): mixed
+    {
+        return is_array($value) || $value instanceof \stdClass
+            ? array_map(self::fieldValue(...), (array)$value)
+            : $value;
+    }
+
+    /** 仅从 cURL 记录的响应头范围取值，保留正文内的空行。 */
+    protected function formatRaw(string $message): array
+    {
+        $length = (int)$this->getInfo(CURLINFO_HEADER_SIZE);
+        $headers = substr($message, 0, $length);
+        preg_match_all('/^Set-Cookie:\s*([^;\r\n]+)/mi', $headers, $matches);
+        $blocks = explode("\r\n\r\n", rtrim($headers, "\r\n"));
+        $fields = [];
+        foreach (explode("\r\n", end($blocks)) as $line) {
+            if (str_contains($line, ':')) {
+                [$name, $value] = explode(':', $line, 2);
+                $fields[$name] = trim($value);
+            }
+        }
+        return [$fields, substr($message, $length), $matches[1]];
+    }
 }

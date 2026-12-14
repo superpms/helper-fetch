@@ -6,14 +6,15 @@
 
 1. [getting-started/usage.md](getting-started/usage.md)：确认安装前提、最小调用方式和 server 端调用形态。
 2. [core/client.md](core/client.md)：理解请求如何被构建并交给 cURL。
-3. [core/response.md](core/response.md)：理解响应对象能读取什么，以及 Header/Cookie 路径当前为什么不能当成稳定能力。
+3. [core/response.md](core/response.md)：理解响应对象能读取什么，以及 Header/Cookie 的读取条件。
+   可参考[请求信封示例](reference/envelope.example.json)和[响应分支](reference/api.md#响应分支)。
 
 ## 按问题读
 
 - 想知道这个包能不能承担某个业务协议：读 [modules/boundaries.md](modules/boundaries.md)。
 - 想改默认超时、UA、SSL、重定向或请求参数拼接：读 [core/client.md](core/client.md) 和 [internals/curl-lifecycle.md](internals/curl-lifecycle.md)。
 - 想确认公开 API、方法签名和返回值：读 [reference/api.md](reference/api.md)。
-- 想排查 `getJsonBody()`、`getXmlBody()` 或 Header/Cookie 相关风险：读 [core/response.md](core/response.md)。
+- 想排查 `getJsonBody()`、`getXmlBody()` 或 Header/Cookie 的读取：读 [core/response.md](core/response.md)。
 
 ## 不在这里读
 

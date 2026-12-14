@@ -1,0 +1,71 @@
+{
+  "request": {
+    "method": "POST",
+    "url": "https://api.example.test/v1/exports",
+    "query": {"lang": "zh-CN"},
+    "headers": {
+      "Accept": ["application/json"],
+      "Content-Type": ["application/json"]
+    },
+    "body": {
+      "type": "json",
+      "content": {"report_id": "sales-2026-11", "format": "xlsx"}
+    },
+    "connect_timeout": 5,
+    "timeout": 30,
+    "options": {"verify_tls": true, "follow_redirects": false}
+  },
+  "response": {
+    "mode": "buffer",
+    "format": "json",
+    "content_type": "application/json",
+    "cases": [
+      {
+        "http_status": [200],
+        "schema": {
+          "type": "object",
+          "required": ["status", "download_url"],
+          "properties": {
+            "status": {"const": "ready"},
+            "download_url": {"type": "string", "minLength": 1}
+          }
+        },
+        "result": "download_link",
+        "output": {"url": "download_url"}
+      },
+      {
+        "http_status": [200, 202],
+        "schema": {
+          "type": "object",
+          "required": ["status", "export_id"],
+          "properties": {
+            "status": {"enum": ["queued", "running"]},
+            "export_id": {"type": "string", "minLength": 1}
+          }
+        },
+        "result": "export_reference",
+        "output": {"id": "export_id"}
+      },
+      {
+        "http_status": [200, 400, 422],
+        "schema": {
+          "type": "object",
+          "required": ["status", "error"],
+          "properties": {
+            "status": {"const": "failed"},
+            "error": {
+              "type": "object",
+              "required": ["error_code", "error_message"],
+              "properties": {
+                "error_code": {"type": "string"},
+                "error_message": {"type": "string"}
+              }
+            }
+          }
+        },
+        "result": "export_error",
+        "output": {"code": "error.error_code", "message": "error.error_message"}
+      }
+    ]
+  }
+}

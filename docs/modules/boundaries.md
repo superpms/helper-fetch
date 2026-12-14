@@ -8,7 +8,8 @@
 - 维护默认 cURL 选项。
 - 设置 URL、HTTP 方法、请求参数、Header、Cookie、超时、Referer、User-Agent。
 - 执行请求并返回 `Response`。
-- 提供原始响应、响应体、JSON/XML 解析和 cURL info 读取；Header/Cookie 相关路径当前有实现风险，不能作为稳定模块能力承诺。
+- 提供原始响应、响应体、JSON/XML 解析和 cURL info 读取。
+- 解析[请求信封](../reference/api.md#请求信封)，按声明匹配响应并提取输出。业务状态与后续操作由调用方决定。
 
 ## 本包不负责
 
