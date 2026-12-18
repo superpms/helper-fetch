@@ -8,10 +8,11 @@
 - 命名空间：`pms\helper\fetch`
 - 自动加载：`pms\\` -> `src/pms/`
 - 运行要求：`php >= 8.1`、`ext-curl`
+- 公开类：`Client`、`Response`、`Envelope`、`EnvelopeTemplate`、`ParamRules`
 
 ## 请求信封
 
-[`envelope.example.json`](envelope.example.json) 展示一次请求及其响应分支。`Envelope::fromArray()` 和 `Envelope::fromJson()` 解析声明。`request` 必填 `url`、`method`、`timeout`，可配置 `query`、`headers`、`body`、`connect_timeout`、`options`。`response` 默认缓冲原文。
+[`envelope.example.json`](envelope.example.json) 展示一次请求及其响应分支。格式见 APM：superpms 框架端 → 跨项目协议 →《请求信封格式》。
 
 ```php
 use pms\helper\fetch\Client;
@@ -23,17 +24,50 @@ $result = $response->getResult();
 $output = $response->getOutput();
 ```
 
-- `$envelope->request` 与 `$envelope->response` 是规范化的声明。`toArray()` 和 `toJson()` 导出信封，`fullUrl()` 返回追加查询参数后的地址。`with(['request' => ['timeout' => 60]])` 返回新信封，按字段替换请求参数。传入 `response` 时整体替换响应声明。
-- `response.mode` 默认为 `buffer`。`format` 支持 json、xml、text、raw。提供 `cases` 时默认 json，其他情况默认 raw。可用 `content_type` 指定媒体类型，匹配时忽略大小写和分号后的参数。
-- `stream` 模式的 raw、sse 分别在执行前绑定 `onChunk()`、`onSse()`。`download` 模式绑定 `saveTo($localPath)`。这两种模式不匹配响应分支。
+- 顶层只有 `request`、`response`，两者都必填；request 只接受 `url`、`method`、`query`、`headers`、`body`、`timeout`、`connect_timeout`、`options`，出现其他键时抛出 `InvalidArgumentException`。
+- `body.type` 为 json、form、text、binary、multipart。binary 写 `mime` 与 `source`；multipart 写有序的 `parts`，文本分段 `{name, value}`，文件分段 `{name, filename, mime, source}`。`source` 为 `{type: base64, content}` 或 `{type: local, slot}`。
+- `response.mode` 必填：buffer（`format` 必填，json、xml 必须声明非空 `cases`）、stream（`format` 为 raw、sse）、download、discard（只报告传输结果）。
+- `$envelope->request` 与 `$envelope->response` 是规范化的声明。`toArray()`、`toJson()` 导出信封，`fullUrl()` 返回追加查询参数后的地址，`slots()` 返回 local 来源的槽位名。`with(['request' => ['timeout' => 60]])` 返回新信封，按字段替换请求参数；传入 `response` 时整体替换响应声明。
+- 执行前用 `Client::attach($slot, $path)` 绑定槽位，未绑定时 `execute()` 抛出异常。stream 的 raw、sse 分别绑定 `onChunk()`、`onSse()`，download 绑定 `saveTo($localPath)`。
 
 ### 响应分支
 
 首次调用 `getResult()` 或 `getOutput()` 时，按顺序选择第一个匹配的 `response.cases` 项并缓存结果。每项提供 HTTP 状态码列表 `http_status` 和调用方自定的非空字符串 `result`，可附加 `schema` 与 `output`。HTTP 200 相同时可用 `{"type":"object","required":["code"],"properties":{"code":{"const":0}}}` 区分响应。
 
 - `schema` 支持 JSON Schema 的单一 `type`、`required`、`properties`、布尔 `additionalProperties`、`items`、`const`、`enum`、`minLength`、`maxLength`、`minItems`、`maxItems`、`minimum`、`maximum`。未支持的关键字在构造时抛出 `InvalidArgumentException`。
-- `output` 从解析后的响应体根部取值。例如 `{"code":"error.error_code","first":"items.0.id"}`。路径缺失时该字段为 `null`，对象转成 PHP 关联数组。
-- 没有分支、未匹配、传输失败均返回 `null` 和 `[]`。HTTP 错误状态可以显式声明分支。需要解析的 JSON、XML 无效时分别抛出 `JsonException`、`UnexpectedValueException`，原文仍可通过 `getBody()` 读取。业务含义由调用方决定。
+- `output` 从解析后的响应体根部取值，例如 `{"code":"error.error_code","first":"items.0.id"}`。路径缺失时该字段为 `null`。`getOutput()` 把 JSON 对象转成关联数组，`getOutput(false)` 保留对象形态。
+- 没有分支、未匹配、传输失败均返回 `null` 和 `[]`。需要解析的 JSON、XML 无效时分别抛出 `JsonException`、`UnexpectedValueException`，原文仍可通过 `getBody()` 读取。`withDeclaration($response)` 用另一份响应声明重新匹配同一次响应。
+
+## 请求信封模板
+
+[`envelope-template.example.json`](envelope-template.example.json) 展示一份带参数声明的模板。格式见 APM：superpms 框架端 → 跨项目协议 →《请求信封模板格式》。
+
+```php
+use pms\helper\fetch\EnvelopeTemplate;
+
+$template = EnvelopeTemplate::fromJson($json);
+$envelope = $template->bindParams(['sku' => 'A1', 'count' => 3]);
+```
+
+- `EnvelopeTemplate::fromArray()`、`fromJson()` 解析 `{params?, request, response}`；`toArray()` 导出。`$template->params` 为 `ParamRules`，嵌入模板为 null；`$template->references` 列出 `{ref, segments, position}`，position 为 url、text、json。
+- `bindParams($values)` 按 params 校验并补默认值后绑定，返回 `Envelope`。`bind(callable $resolve)` 由嵌入方提供取值函数，入参为占位符路径段列表。
+- `EnvelopeTemplate::checkReference(ParamRules $roots, array $reference, string $label)` 按参数根检查占位符位置；`EnvelopeTemplate::valueAt($value, $segments)` 按路径段取值。
+
+## ParamRules
+
+类名：`pms\helper\fetch\ParamRules`。字段规则「字段名 => 规则」，键为 desc、required、empty-text、default、type、enum、package、item、min、max、minlength、maxlength；type 为 string、int、float、boolean、array、enum、package、packages、data_url、http_url。
+
+| 方法 | 作用 |
+| --- | --- |
+| `fromArray($rules, $path = 'params')` | 解析规则，错误信息含字段位置 |
+| `toArray()` | 导出规范化规则 |
+| `names()`、`has($name)`、`required($name)` | 字段名、是否声明、是否必填 |
+| `apply($values, $path)` | 校验并规范化：严格类型、默认值、范围，丢弃未声明字段 |
+| `applyPresent($values, $path)` | 只检查已提交字段 |
+| `missing($values)` | 缺失且没有默认值的必填字段 |
+| `locate($segments, $label)` | 沿路径查找规则，返回 `{type, required, open}` |
+| `sameType($left, $leftName, $right, $rightName)` | 比较两个字段的类型声明 |
+| `toJsonSchema()` | 转为 JSON Schema |
 
 ## Client
 

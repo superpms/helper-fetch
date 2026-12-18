@@ -7,7 +7,7 @@
 1. [getting-started/usage.md](getting-started/usage.md)：确认安装前提、最小调用方式和 server 端调用形态。
 2. [core/client.md](core/client.md)：理解请求如何被构建并交给 cURL。
 3. [core/response.md](core/response.md)：理解响应对象能读取什么，以及 Header/Cookie 的读取条件。
-   可参考[请求信封示例](reference/envelope.example.json)和[响应分支](reference/api.md#响应分支)。
+   可参考[请求信封示例](reference/envelope.example.json)、[请求信封模板示例](reference/envelope-template.example.json)和[响应分支](reference/api.md#响应分支)。
 
 ## 按问题读
 

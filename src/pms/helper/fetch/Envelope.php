@@ -12,9 +12,15 @@ final class Envelope
 {
     public const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 
-    public const BODY_TYPES = ['json', 'form', 'text', 'base64', 'multipart'];
+    public const BODY_TYPES = ['json', 'form', 'text', 'binary', 'multipart'];
 
-    public const RESPONSE_MODES = ['buffer', 'stream', 'download'];
+    public const SOURCE_TYPES = ['base64', 'local'];
+
+    public const RESPONSE_MODES = ['buffer', 'stream', 'download', 'discard'];
+
+    public const BUFFER_FORMATS = ['raw', 'json', 'xml', 'text'];
+
+    private const REQUEST_KEYS = ['method', 'url', 'query', 'headers', 'body', 'timeout', 'connect_timeout', 'options'];
 
     public const STREAM_FORMATS = ['raw', 'sse'];
 
@@ -26,12 +32,23 @@ final class Envelope
     ) {
     }
 
-    /** 分别解析请求与响应声明。 */
+    /** 分别解析请求与响应声明，未定义的字段按错误处理。 */
     public static function fromArray(array $envelope): self
     {
+        $unknown = array_diff(array_keys($envelope), ['request', 'response']);
+        if ($unknown !== []) {
+            throw new InvalidArgumentException('请求信封包含未定义的字段：' . implode('、', $unknown));
+        }
         $request = $envelope['request'] ?? null;
         if (!is_array($request)) {
             throw new InvalidArgumentException('请求信封 request 须为对象');
+        }
+        $unknown = array_diff(array_keys($request), self::REQUEST_KEYS);
+        if ($unknown !== []) {
+            throw new InvalidArgumentException('请求信封 request 包含未定义的字段：' . implode('、', $unknown));
+        }
+        if (!array_key_exists('response', $envelope)) {
+            throw new InvalidArgumentException('请求信封须声明 response');
         }
         $url = $request['url'] ?? null;
         if (!is_string($url) || !preg_match('#^https?://[^/\s]+#i', $url)) {
@@ -56,7 +73,7 @@ final class Envelope
             'timeout' => $timeout,
             'connect_timeout' => $connectTimeout,
             'options' => self::options($request['options'] ?? []),
-        ], self::response(array_key_exists('response', $envelope) ? $envelope['response'] : []));
+        ], self::response($envelope['response']));
     }
 
     /** JSON 请求体和 schema 的字面值保留对象、列表的区别。 */
@@ -125,6 +142,18 @@ final class Envelope
             . ($fragment === null ? '' : '#' . $fragment);
     }
 
+    /** @return list<string> 请求体引用的本地文件槽位，执行前由执行方绑定 */
+    public function slots(): array
+    {
+        $body = $this->request['body'];
+        $sources = match ($body['type'] ?? null) {
+            'binary' => [$body['source']],
+            'multipart' => array_column(array_filter($body['parts'], static fn(array $part) => isset($part['source'])), 'source'),
+            default => [],
+        };
+        return array_values(array_unique(array_column(array_filter($sources, static fn(array $source) => $source['type'] === 'local'), 'slot')));
+    }
+
     /** 替换指定请求字段，响应声明整体替换。 */
     public function with(array $changes): self
     {
@@ -182,6 +211,15 @@ final class Envelope
         if (!is_array($body) || !in_array($body['type'] ?? null, self::BODY_TYPES, true)) {
             throw new InvalidArgumentException('请求信封 body.type 须为 ' . implode('、', self::BODY_TYPES));
         }
+        $keys = match ($body['type']) {
+            'json', 'form', 'text' => ['type', 'content'],
+            'binary' => ['type', 'mime', 'source'],
+            'multipart' => ['type', 'parts'],
+        };
+        $unknown = array_diff(array_keys($body), $keys);
+        if ($unknown !== []) {
+            throw new InvalidArgumentException('请求信封 body 包含未定义的字段：' . implode('、', $unknown));
+        }
         switch ($body['type']) {
             case 'json':
                 if (!array_key_exists('content', $body)) {
@@ -195,75 +233,111 @@ final class Envelope
                     throw new InvalidArgumentException('请求信封 text 请求体 content 须为字符串');
                 }
                 return ['type' => 'text', 'content' => $body['content']];
-            case 'base64':
-                if (!is_string($body['content'] ?? null) || base64_decode($body['content'], true) === false) {
-                    throw new InvalidArgumentException('请求信封 base64 请求体 content 须为 Base64 字符串');
-                }
-                return ['type' => 'base64', 'content' => $body['content']];
+            case 'binary':
+                return [
+                    'type' => 'binary',
+                    'mime' => self::line($body['mime'] ?? null, 'body.mime'),
+                    'source' => self::source($body['source'] ?? null, 'body.source'),
+                ];
             case 'multipart':
-                $fields = $body['fields'] ?? [];
-                if (!is_array($fields)) {
-                    throw new InvalidArgumentException('请求信封 multipart 请求体 fields 须为对象');
+                $parts = $body['parts'] ?? null;
+                if (!is_array($parts) || !array_is_list($parts)) {
+                    throw new InvalidArgumentException('请求信封 multipart 请求体 parts 须为列表');
                 }
-                foreach ($fields as $name => $value) {
-                    if (!is_string($value)) {
-                        throw new InvalidArgumentException('请求信封 multipart 字段 ' . $name . ' 须为字符串');
+                foreach ($parts as $index => $part) {
+                    $path = "body.parts.{$index}";
+                    if (!is_array($part)) {
+                        throw new InvalidArgumentException("请求信封 {$path} 须为对象");
                     }
-                }
-                $files = $body['files'] ?? [];
-                if (!is_array($files) || !array_is_list($files)) {
-                    throw new InvalidArgumentException('请求信封 multipart 请求体 files 须为列表');
-                }
-                foreach ($files as $index => $file) {
-                    if (!is_array($file) || !is_string($file['field'] ?? null) || !is_string($file['filename'] ?? null)
-                        || !is_string($file['mime'] ?? null) || !is_string($file['content'] ?? null)
-                        || base64_decode($file['content'], true) === false) {
-                        throw new InvalidArgumentException('请求信封 multipart files.' . $index . ' 须含 field、filename、mime 与 Base64 content');
+                    $file = array_key_exists('source', $part);
+                    $unknown = array_diff(array_keys($part), $file ? ['name', 'filename', 'mime', 'source'] : ['name', 'value']);
+                    if ($unknown !== []) {
+                        throw new InvalidArgumentException("请求信封 {$path} 包含未定义的字段：" . implode('、', $unknown));
                     }
+                    $parts[$index] = $file ? [
+                        'name' => self::line($part['name'] ?? null, "{$path}.name"),
+                        'filename' => self::line($part['filename'] ?? null, "{$path}.filename"),
+                        'mime' => self::line($part['mime'] ?? null, "{$path}.mime"),
+                        'source' => self::source($part['source'], "{$path}.source"),
+                    ] : [
+                        'name' => self::line($part['name'] ?? null, "{$path}.name"),
+                        'value' => is_string($part['value'] ?? null) ? $part['value'] : throw new InvalidArgumentException("请求信封 {$path}.value 须为字符串"),
+                    ];
                 }
-                return ['type' => 'multipart', 'fields' => $fields, 'files' => $files];
+                return ['type' => 'multipart', 'parts' => $parts];
         }
         throw new InvalidArgumentException('请求信封 body.type 无效');
     }
 
-    /** 缓冲模式可以声明解析格式、媒体类型与按顺序匹配的响应分支。 */
+    /** 文件内容来源：base64 内联，local 为执行方绑定的本地文件槽位。 */
+    private static function source(mixed $source, string $path): array
+    {
+        if (!is_array($source) || !in_array($source['type'] ?? null, self::SOURCE_TYPES, true)) {
+            throw new InvalidArgumentException("请求信封 {$path}.type 须为 " . implode('、', self::SOURCE_TYPES));
+        }
+        if ($source['type'] === 'base64') {
+            if (array_diff(array_keys($source), ['type', 'content']) !== []
+                || !is_string($source['content'] ?? null) || base64_decode($source['content'], true) === false) {
+                throw new InvalidArgumentException("请求信封 {$path} 须为 {type: base64, content: Base64 字符串}");
+            }
+            return ['type' => 'base64', 'content' => $source['content']];
+        }
+        if (array_diff(array_keys($source), ['type', 'slot']) !== []) {
+            throw new InvalidArgumentException("请求信封 {$path} 须为 {type: local, slot: 槽位名}");
+        }
+        return ['type' => 'local', 'slot' => self::line($source['slot'] ?? null, "{$path}.slot")];
+    }
+
+    /** 非空的单行字符串。 */
+    private static function line(mixed $value, string $path): string
+    {
+        if (!is_string($value) || $value === '' || preg_match('/[\r\n]/', $value)) {
+            throw new InvalidArgumentException("请求信封 {$path} 须为非空的单行字符串");
+        }
+        return $value;
+    }
+
+    /** 接收方式必须声明：buffer 读取完整响应并匹配分支，stream 按块回调，download 写入本地文件，discard 只报告传输结果。 */
     private static function response(mixed $response): array
     {
         if (!is_array($response) || array_diff_key($response, array_flip(['mode', 'format', 'content_type', 'cases']))) {
             throw new InvalidArgumentException('请求信封 response 声明无效');
         }
-        $mode = $response['mode'] ?? 'buffer';
+        $mode = $response['mode'] ?? null;
         if (!in_array($mode, self::RESPONSE_MODES, true)) {
             throw new InvalidArgumentException('请求信封 response.mode 须为 ' . implode('、', self::RESPONSE_MODES));
         }
-        if ($mode !== 'buffer') {
-            if (array_key_exists('cases', $response) || array_key_exists('content_type', $response)) {
-                throw new InvalidArgumentException('response.cases、content_type 仅用于 buffer');
+        if ($mode === 'download' || $mode === 'discard') {
+            if (count($response) !== 1) {
+                throw new InvalidArgumentException("{$mode} 只声明 response.mode");
             }
-            if ($mode === 'download') {
-                if (array_key_exists('format', $response)) {
-                    throw new InvalidArgumentException('download 不接受 response.format');
-                }
-                return ['mode' => $mode];
+            return ['mode' => $mode];
+        }
+        if ($mode === 'stream') {
+            if (array_diff(array_keys($response), ['mode', 'format']) !== []) {
+                throw new InvalidArgumentException('stream 只声明 response.mode、format');
             }
-            $format = $response['format'] ?? 'raw';
+            $format = $response['format'] ?? null;
             if (!in_array($format, self::STREAM_FORMATS, true)) {
-                throw new InvalidArgumentException('请求信封 response.format 须为 raw、sse');
+                throw new InvalidArgumentException('stream 的 response.format 须为 raw、sse');
             }
             return ['mode' => $mode, 'format' => $format];
         }
 
-        $format = $response['format'] ?? (isset($response['cases']) ? 'json' : 'raw');
-        if (!in_array($format, ['raw', 'json', 'xml', 'text'], true)) {
-            throw new InvalidArgumentException('buffer 的 response.format 须为 raw、json、xml、text');
+        $format = $response['format'] ?? null;
+        if (!in_array($format, self::BUFFER_FORMATS, true)) {
+            throw new InvalidArgumentException('buffer 的 response.format 须为 ' . implode('、', self::BUFFER_FORMATS));
         }
         $contentType = $response['content_type'] ?? null;
         if ($contentType !== null && (!is_string($contentType) || !preg_match('~^[^/;\s]+/[^/;\s]+$~D', $contentType))) {
             throw new InvalidArgumentException('response.content_type 须为媒体类型');
         }
+        if (($format === 'json' || $format === 'xml') && !array_key_exists('cases', $response)) {
+            throw new InvalidArgumentException("buffer 的 {$format} 响应须声明 response.cases");
+        }
         $cases = array_key_exists('cases', $response) ? $response['cases'] : [];
-        if (!is_array($cases) || !array_is_list($cases)) {
-            throw new InvalidArgumentException('response.cases 须为列表');
+        if (!is_array($cases) || !array_is_list($cases) || (array_key_exists('cases', $response) && $cases === [])) {
+            throw new InvalidArgumentException('response.cases 须为非空列表');
         }
         foreach ($cases as $i => $case) {
             $path = "response.cases.{$i}";

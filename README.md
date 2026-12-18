@@ -40,6 +40,9 @@ $data = $response->getJsonBody(true);
 
 - `Client`：请求构建与执行入口，封装默认 cURL 选项、请求方法、参数拼接、Header、Cookie、超时、Referer、User-Agent。
 - `Response`：响应读取对象，保留原始响应、响应体、JSON/XML 解析和 `curl_getinfo()` 读取；Header/Cookie 路径当前存在实现边界，不能当成稳定 Header 数组能力使用。
+- `Envelope`：请求信封，用 JSON 描述一次完整请求与响应接收方式，`Client::fromEnvelope()` 执行，`Response::getResult()`、`getOutput()` 读取命中的响应分支。
+- `EnvelopeTemplate`：请求信封模板，声明参数与占位符，绑定后得到 `Envelope`。
+- `ParamRules`：字段规则，模板参数、Http2MCP 参数与工作流字段声明共用。
 
 ## 文档索引
 
@@ -49,7 +52,7 @@ $data = $response->getJsonBody(true);
 - [Response 响应读取](docs/core/response.md)：响应体、JSON/XML、Header/Cookie 实现边界、cURL info。
 - [模块边界](docs/modules/boundaries.md)：helper-fetch 与 helper-hrb、kit、server 业务代码的职责分界。
 - [内部实现](docs/internals/curl-lifecycle.md)：cURL 句柄生命周期、选项应用、异常触发点。
-- [API 参考](docs/reference/api.md)：公开类、常量、方法清单。
+- [API 参考](docs/reference/api.md)：公开类、常量、方法清单，含请求信封、请求信封模板与字段规则。
 
 ## 边界说明
 

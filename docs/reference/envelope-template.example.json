@@ -1,0 +1,33 @@
+{
+  "params": {
+    "sku": {"required": true, "type": "string", "desc": "商品编码"},
+    "count": {"required": true, "type": "int", "min": 1, "desc": "数量"},
+    "tags": {"type": "array", "item": {"type": "string"}, "desc": "标签"},
+    "note": {"type": "string", "maxlength": 200, "desc": "备注"}
+  },
+  "request": {
+    "method": "POST",
+    "url": "https://api.example.test/v1/items/{sku}/stock",
+    "headers": {"Accept": ["application/json"], "X-Note": ["{note}"]},
+    "body": {"type": "json", "content": {"count": "{count}", "tags": "{tags}"}},
+    "timeout": 10
+  },
+  "response": {
+    "mode": "buffer",
+    "format": "json",
+    "cases": [
+      {
+        "http_status": [200],
+        "schema": {"type": "object", "required": ["code", "data"], "properties": {"code": {"const": 200}}},
+        "result": "complete",
+        "output": {"stock": "data.stock"}
+      },
+      {
+        "http_status": [200, 400, 422, 500],
+        "schema": {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}},
+        "result": "fail",
+        "output": {"message": "message"}
+      }
+    ]
+  }
+}

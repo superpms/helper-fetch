@@ -28,7 +28,7 @@ class Response{
          * @var array 请求前置的选项
          */
         protected array $options,
-        private readonly array $declaration = [],
+        private array $declaration = [],
     ){
 
         $this->status = (int)curl_getinfo($handler, CURLINFO_HTTP_CODE);
@@ -127,16 +127,33 @@ class Response{
         return $this->headers;
     }
 
+    /**
+     * 按另一份 buffer 响应声明解释已收到的响应体，用于流式接收后按统一响应读取未进入事件的正文。
+     * @param array $declaration 规范化的响应声明，取自 Envelope::$response
+     * @return static
+     */
+    public function withDeclaration(array $declaration): static
+    {
+        $response = clone $this;
+        $response->declaration = $declaration;
+        $response->matched = null;
+        return $response;
+    }
+
     /** 首个匹配分支的调用方标识，未命中时返回 null。 */
     public function getResult(): ?string
     {
         return $this->matchCase()['result'];
     }
 
-    /** 按同一分支的 output 映射提取字段，未命中时返回空数组。 */
-    public function getOutput(): array
+    /**
+     * 按同一分支的 output 映射提取字段，未命中时返回空数组。
+     * @param bool $assoc true 时 JSON 对象转为关联数组，false 时保留 stdClass，区分空对象与空列表
+     */
+    public function getOutput(bool $assoc = true): array
     {
-        return $this->matchCase()['output'];
+        $output = $this->matchCase()['output'];
+        return $assoc ? array_map(self::fieldValue(...), $output) : $output;
     }
 
     /** 按 HTTP 状态、媒体类型及响应结构匹配，保留原始响应供调用方检查。 */
@@ -181,7 +198,7 @@ class Response{
                         break;
                     }
                 }
-                $output[$name] = self::fieldValue($value);
+                $output[$name] = $value;
             }
             return $this->matched = ['result' => $case['result'], 'output' => $output];
         }

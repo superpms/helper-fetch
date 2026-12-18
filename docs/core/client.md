@@ -61,7 +61,7 @@ $client->setUrl('https://example.com/api')
 
 `POST` 分支会启用 `CURLOPT_POST` 并把原始 `$data` 写入 `CURLOPT_POSTFIELDS`。
 
-直接使用 `setData()` 时由调用方编码数据并设置请求头。使用[请求信封](../reference/api.md#请求信封)时按 `request.body.type` 编码。
+直接使用 `setData()` 时由调用方编码数据并设置请求头。使用[请求信封](../reference/api.md#请求信封)时按 `request.body.type` 编码：binary、multipart 的文件内容按流读取发送，local 来源须先用 `attach($slot, $path)` 绑定本地文件。
 
 ### HEAD
 

@@ -188,7 +188,8 @@ class Client
 
 
     /**
-     * 按请求信封生成客户端；stream 模式须再调用 onChunk、onSse，download 模式须再调用 saveTo。
+     * 按请求信封生成客户端；stream 模式须再调用 onChunk、onSse，download 模式须再调用 saveTo，
+     * 请求体引用本地文件槽位时须再调用 attach。
      * @param Envelope $envelope 请求信封
      * @return static
      */
@@ -235,22 +236,32 @@ class Client
         $declared = array_change_key_case($headers);
         $body = $request['body'];
         if ($body !== null) {
-            [$payload, $contentType] = match ($body['type']) {
-                'json' => [json_encode($body['content'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'application/json'],
-                'form' => [self::formBody($body['content']), 'application/x-www-form-urlencoded'],
-                'text' => [$body['content'], 'text/plain; charset=utf-8'],
-                'base64' => [base64_decode($body['content'], true), 'application/octet-stream'],
-                'multipart' => [self::multipartBody($body), null],
+            $contentType = match ($body['type']) {
+                'json' => 'application/json',
+                'form' => 'application/x-www-form-urlencoded',
+                'text' => 'text/plain; charset=utf-8',
+                'binary' => $body['mime'],
+                'multipart' => 'multipart/form-data; boundary=' . ($client->boundary = bin2hex(random_bytes(16))),
             };
-            if ($contentType !== null && !isset($declared['content-type'])) {
+            if (!isset($declared['content-type'])) {
                 $headers['Content-Type'] = [$contentType];
             }
-            $client->options[CURLOPT_POSTFIELDS] = $payload;
+            match ($body['type']) {
+                'json' => $client->options[CURLOPT_POSTFIELDS] = json_encode($body['content'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'form' => $client->options[CURLOPT_POSTFIELDS] = self::formBody($body['content']),
+                'text' => $client->options[CURLOPT_POSTFIELDS] = $body['content'],
+                'binary', 'multipart' => $client->upload = $body,
+            };
+            if ($client->upload !== null) {
+                // 上传由读取回调分段发送，不等待 100-continue。
+                $headers['Expect'] = [''];
+                $client->slots = array_fill_keys($envelope->slots(), null);
+            }
         }
         $lines = [];
         foreach ($headers as $name => $values) {
             foreach ($values as $value) {
-                $lines[] = $name . ': ' . $value;
+                $lines[] = $value === '' ? $name . ':' : $name . ': ' . $value;
             }
         }
         $client->options[CURLOPT_HTTPHEADER] = $lines;
@@ -327,8 +338,32 @@ class Client
         return $this;
     }
 
+    /**
+     * 把请求体中的本地文件槽位绑定到本地文件，执行时从磁盘分段读取发送。
+     * @param string $slot 信封声明的槽位名
+     * @param string $path 本地文件路径
+     * @return static
+     */
+    public function attach(string $slot, string $path): static
+    {
+        if (!array_key_exists($slot, $this->slots)) {
+            throw new \LogicException('请求信封未声明本地文件槽位 ' . $slot);
+        }
+        $this->slots[$slot] = $path;
+        return $this;
+    }
+
     /** 本次请求的响应声明，交由 Response 解释。 */
     private array $responseDeclaration = [];
+
+    /** binary、multipart 请求体，执行时组装为分段数据。 */
+    private ?array $upload = null;
+
+    /** multipart 分隔符。 */
+    private string $boundary = '';
+
+    /** @var array<string, ?string> 本地文件槽位 => 绑定的文件路径 */
+    private array $slots = [];
 
     /** SSE 模式保留的响应体原文。 */
     protected ?string $streamBody = null;
@@ -365,17 +400,95 @@ class Client
         return implode('&', $pairs);
     }
 
-    private static function multipartBody(array $body): array
+    /**
+     * 组装上传分段：字符串原样发送，本地文件以打开的句柄分段读取。
+     * @param list<resource> $files 打开的文件句柄，由调用方关闭
+     * @return list<string|resource>
+     */
+    private function uploadSegments(array &$files): array
     {
-        $fields = $body['fields'];
-        foreach ($body['files'] as $file) {
-            $fields[$file['field']] = new \CURLStringFile(base64_decode($file['content'], true), $file['filename'], $file['mime']);
+        $content = function (array $source) use (&$files) {
+            if ($source['type'] === 'base64') {
+                return base64_decode($source['content'], true);
+            }
+            $path = $this->slots[$source['slot']];
+            $file = fopen($path, 'rb');
+            if ($file === false) {
+                throw new \RuntimeException('上传文件无法读取：' . $path);
+            }
+            $files[] = $file;
+            return $file;
+        };
+        if ($this->upload['type'] === 'binary') {
+            return [$content($this->upload['source'])];
         }
-        return $fields;
+        $quote = static fn(string $text): string => str_replace(['\\', '"'], ['\\\\', '\\"'], $text);
+        $segments = [];
+        foreach ($this->upload['parts'] as $part) {
+            $head = '--' . $this->boundary . "\r\n" . 'Content-Disposition: form-data; name="' . $quote($part['name']) . '"';
+            if (isset($part['source'])) {
+                $segments[] = $head . '; filename="' . $quote($part['filename']) . "\"\r\nContent-Type: " . $part['mime'] . "\r\n\r\n";
+                $segments[] = $content($part['source']);
+                $segments[] = "\r\n";
+            } else {
+                $segments[] = $head . "\r\n\r\n" . $part['value'] . "\r\n";
+            }
+        }
+        $segments[] = '--' . $this->boundary . "--\r\n";
+        return $segments;
+    }
+
+    /** 按顺序读取上传分段，设置读取回调与请求体长度。 */
+    private function prepareUpload(array $segments): void
+    {
+        $size = 0;
+        foreach ($segments as $segment) {
+            $size += is_string($segment) ? strlen($segment) : fstat($segment)['size'];
+        }
+        $index = 0;
+        $offset = 0;
+        $this->options[CURLOPT_UPLOAD] = 1;
+        $this->options[CURLOPT_INFILESIZE] = $size;
+        $this->options[CURLOPT_READFUNCTION] = static function ($curl, $stream, int $length) use ($segments, &$index, &$offset): string {
+            while (isset($segments[$index])) {
+                $segment = $segments[$index];
+                $chunk = is_string($segment) ? (string)substr($segment, $offset, $length) : (string)fread($segment, $length);
+                if ($chunk !== '') {
+                    $offset += strlen($chunk);
+                    return $chunk;
+                }
+                $index++;
+                $offset = 0;
+            }
+            return '';
+        };
     }
 
     public function execute(): Response
     {
+        if ($this->upload === null) {
+            return $this->send();
+        }
+        $unbound = array_keys(array_filter($this->slots, static fn(?string $path) => $path === null));
+        if ($unbound !== []) {
+            throw new \LogicException('请求信封的本地文件槽位未绑定：' . implode('、', $unbound) . '，须先调用 attach');
+        }
+        $files = [];
+        try {
+            $this->prepareUpload($this->uploadSegments($files));
+            return $this->send();
+        } finally {
+            foreach ($files as $file) {
+                fclose($file);
+            }
+        }
+    }
+
+    private function send(): Response
+    {
+        if (($this->responseDeclaration['mode'] ?? null) === 'discard') {
+            $this->options[CURLOPT_WRITEFUNCTION] = static fn($curl, string $chunk): int => strlen($chunk);
+        }
         if (($this->responseDeclaration['mode'] ?? null) === 'stream' && !isset($this->options[CURLOPT_WRITEFUNCTION])) {
             throw new \LogicException('请求信封为 stream 模式，须先调用 onChunk、onSse');
         }
