@@ -20,6 +20,9 @@ final class EnvelopeTemplate
     /** JSON 请求体：替换后保留原类型。 */
     public const POSITION_JSON = 'json';
 
+    /** 查询参数中的数组和对象先编码为单个 JSON 字符串。 */
+    public const POSITION_QUERY = 'query';
+
     /** 其余字符串位置：替换值须为标量，转成字符串。 */
     public const POSITION_TEXT = 'text';
 
@@ -96,7 +99,7 @@ final class EnvelopeTemplate
     }
 
     /**
-     * 按参数根的声明检查一个占位符：url 路径段须为必有值的标量，字符串位置的声明类型须为标量。
+     * url 路径段须为必有值的标量，query 可引用结构化字段，其他文本位置须引用标量。
      * 所在协议声明参数根时调用，独立模板加载时自动调用。
      *
      * @param array{ref: string, segments: list<string>, position: string} $reference 占位符
@@ -131,6 +134,9 @@ final class EnvelopeTemplate
                     throw new InvalidArgumentException("请求参数 {$ref} 不能作为地址路径");
                 }
                 return null;
+            }
+            if ($position === self::POSITION_QUERY && (is_array($value) || $value instanceof stdClass)) {
+                return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
             }
             if (!is_scalar($value)) {
                 throw new InvalidArgumentException("请求参数 {$ref} 须为标量");
@@ -188,9 +194,9 @@ final class EnvelopeTemplate
                 $parts[2],
             ) . $parts[3];
         }
-        foreach (['query', 'headers'] as $part) {
+        foreach (['query' => self::POSITION_QUERY, 'headers' => self::POSITION_TEXT] as $part => $position) {
             if (isset($request[$part]) && is_array($request[$part])) {
-                $request[$part] = self::text($request[$part], $replace);
+                $request[$part] = self::text($request[$part], $replace, position: $position);
             }
         }
         $body = $request['body'] ?? null;
@@ -228,10 +234,10 @@ final class EnvelopeTemplate
     /**
      * 字符串位置：整值为占位符时替换，null 删除字段。对象中只处理 $keys 列出的键，source 只处理 content。
      */
-    private static function text(mixed $value, callable $replace, ?array $keys = null): mixed
+    private static function text(mixed $value, callable $replace, ?array $keys = null, string $position = self::POSITION_TEXT): mixed
     {
         if (is_string($value)) {
-            return preg_match('/^\{([^{}]*)\}$/D', $value, $matches) ? $replace($matches[1], self::POSITION_TEXT) : $value;
+            return preg_match('/^\{([^{}]*)\}$/D', $value, $matches) ? $replace($matches[1], $position) : $value;
         }
         if (!is_array($value)) {
             return $value;
@@ -242,7 +248,9 @@ final class EnvelopeTemplate
                 $fields[$key] = $item;
                 continue;
             }
-            $item = $key === 'source' && is_array($item) ? self::text($item, $replace, ['content']) : self::text($item, $replace);
+            $item = $keys !== null && $key === 'source' && is_array($item)
+                ? self::text($item, $replace, ['content'])
+                : self::text($item, $replace, position: $position);
             if ($item !== null) {
                 $fields[$key] = $item;
             }
